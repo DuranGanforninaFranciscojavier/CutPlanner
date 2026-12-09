@@ -1,7 +1,7 @@
 /**
  * ==============================================================================
  * ARCHIVO: Config.gs
- * Catálogo de tablas, cabeceras, estados y perfiles (Backend AppSheet v4)
+ * Catálogo de tablas, cabeceras, estados y perfiles (Backend AppSheet v4.1)
  * ==============================================================================
  * Sin colores ni referencias por letra/índice de columna: todo se resuelve por
  * nombre de cabecera de la fila 1 de "Trabajos e Inventario".
@@ -10,10 +10,16 @@
 // --- NOMBRES DE HOJAS (TABLAS DE BASE DE DATOS) ---
 const HOJAS = {
   CONFIG: 'Configuración',
+  TRABAJOS: 'Trabajos',
   VENTANAS_GP60: 'Corredera_GP-60',
-  INVENTARIO: 'Inventario',
+  BLOQUES: 'Bloques_Taller',
+  TAREAS: 'Tareas_Taller',
   PLAN_BARRAS: 'Plan_Barras',
-  PLAN_DETALLE: 'Plan_Cortes_Detalle'
+  PLAN_DETALLE: 'Plan_Cortes_Detalle',
+  PLANTILLA_TAREAS: 'Plantilla_Tareas',
+  GUIAS: 'Guias_Tecnicas',
+  GUIAS_IMAGENES: 'Guias_Imagenes',
+  INVENTARIO: 'Inventario'
 };
 
 // --- CABECERAS ESPERADAS POR TABLA ---
@@ -23,8 +29,22 @@ const COLS_CONFIG = {
   DESCRIPCION: 'Descripción'
 };
 
+const COLS_TRABAJOS = {
+  ID_TRABAJO: 'ID_Trabajo',
+  ID_AVISO: 'ID_Aviso',
+  NOMBRE_PROYECTO: 'Nombre_Proyecto',
+  CLIENTE: 'Cliente',
+  MODO_EJECUCION: 'Modo_Ejecucion',
+  ESTADO_TRABAJO: 'Estado_Trabajo',
+  ACCION_BOT: 'Accion_Bot',
+  FECHA_CREACION: 'Fecha_Creacion',
+  FECHA_COMPILACION: 'Fecha_Compilacion',
+  NOTAS: 'Notas'
+};
+
 const COLS_VENTANAS = {
   ID_VENTANA: 'Id_Ventana',
+  ID_TRABAJO: 'ID_Trabajo',
   NOMBRE_PROYECTO: 'Nombre_Proyecto',
   ETIQUETA: 'Etiqueta',
   SERIE: 'Serie',
@@ -62,6 +82,7 @@ const COLS_INVENTARIO = {
 const COLS_PLAN_BARRAS = {
   ID_BARRA_PLAN: 'ID_Barra_Plan',
   ID_LOTE: 'ID_Lote',
+  ID_TRABAJO: 'ID_Trabajo',
   NOMBRE_PROYECTO: 'Nombre_Proyecto',
   SERIE: 'Serie',
   PERFIL: 'Perfil',
@@ -73,12 +94,15 @@ const COLS_PLAN_BARRAS = {
   CLASIFICACION_RESTO: 'Clasificacion_Resto',
   MODO_EJECUCION: 'Modo_Ejecucion',
   ESTADO_BARRA: 'Estado_Barra',
-  FECHA_PLAN: 'Fecha_Plan'
+  FECHA_PLAN: 'Fecha_Plan',
+  ID_MATERIAL_REAL: 'ID_Material_Real',
+  NOTA_MATERIAL: 'Nota_Material'
 };
 
 const COLS_PLAN_DETALLE = {
   ID_CORTE: 'ID_Corte',
   ID_BARRA_PLAN: 'ID_Barra_Plan',
+  ID_TRABAJO: 'ID_Trabajo',
   ID_VENTANA: 'Id_Ventana',
   NOMBRE_PROYECTO: 'Nombre_Proyecto',
   ETIQUETA_VENTANA: 'Etiqueta_Ventana',
@@ -89,7 +113,79 @@ const COLS_PLAN_DETALLE = {
   FECHA_CORTE: 'Fecha_Corte'
 };
 
+const COLS_BLOQUES = {
+  ID_BLOQUE: 'ID_Bloque',
+  ID_TRABAJO: 'ID_Trabajo',
+  ORDEN_BLOQUE: 'Orden_Bloque',
+  FASE: 'Fase',
+  ESTACION: 'Estacion',
+  TIPO_BLOQUE: 'Tipo_Bloque',
+  TITULO: 'Titulo',
+  SUBTITULO: 'Subtitulo',
+  REF_TIPO: 'Ref_Tipo',
+  REF_ID: 'Ref_ID',
+  ESTADO: 'Estado',
+  FECHA_COMPLETADO: 'Fecha_Completado',
+  NOTA_BLOQUE: 'Nota_Bloque'
+};
+
+const COLS_TAREAS = {
+  ID_TAREA: 'ID_Tarea',
+  ID_BLOQUE: 'ID_Bloque',
+  ID_TRABAJO: 'ID_Trabajo',
+  ORDEN_GLOBAL: 'Orden_Global',
+  ORDEN_PASO: 'Orden_Paso',
+  FASE: 'Fase',
+  TITULO: 'Titulo',
+  MEDIDA_CLAVE: 'Medida_Clave',
+  RESUMEN_CORTO: 'Resumen_Corto',
+  ID_GUIA: 'ID_Guia',
+  TIPO_PASO: 'Tipo_Paso',
+  ORIGEN: 'Origen',
+  REF_TIPO: 'Ref_Tipo',
+  REF_ID: 'Ref_ID',
+  ESTADO: 'Estado',
+  NOTA_INCIDENCIA: 'Nota_Incidencia',
+  FECHA_COMPLETADA: 'Fecha_Completada'
+};
+
+const COLS_PLANTILLA = {
+  ID_PLANTILLA: 'ID_Plantilla',
+  SERIE: 'Serie',
+  ORDEN_BASE: 'Orden_Base',
+  FASE: 'Fase',
+  ESTACION: 'Estacion',
+  ALCANCE: 'Alcance',
+  TIPO_BLOQUE: 'Tipo_Bloque',
+  TIPO_PASO: 'Tipo_Paso',
+  CONDICION: 'Condicion',
+  TITULO_PLANTILLA: 'Titulo_Plantilla',
+  RESUMEN_PLANTILLA: 'Resumen_Plantilla',
+  ID_GUIA: 'ID_Guia',
+  ACTIVO: 'Activo'
+};
+
+const COLS_GUIAS = {
+  ID_GUIA: 'ID_Guia',
+  SERIE: 'Serie',
+  TITULO: 'Titulo',
+  RESUMEN_CORTO: 'Resumen_Corto',
+  DETALLE_COMPLETO: 'Detalle_Completo'
+};
+
 // --- ENUMERACIONES DE DOMINIO ---
+const ESTADOS_TRABAJO = {
+  BORRADOR: 'Borrador',
+  EN_TALLER: 'En_Taller',
+  TERMINADO: 'Terminado',
+  CANCELADO: 'Cancelado'
+};
+
+const ACCIONES_BOT = {
+  COMPILAR: 'COMPILAR',
+  RECALCULAR: 'RECALCULAR'
+};
+
 const ESTADOS_VENTANA = {
   PENDIENTE: 'Pendiente',
   PLANIFICADA: 'Planificada',
@@ -106,6 +202,52 @@ const ESTADOS_BARRA = {
 const ESTADOS_CORTE = {
   PENDIENTE: 'Pendiente',
   CORTADO: 'Cortado'
+};
+
+const TIPOS_BLOQUE = {
+  OPERATIVO: 'OPERATIVO',
+  CONTROL_CALIDAD: 'CONTROL_CALIDAD'
+};
+
+const ESTADOS_BLOQUE = {
+  PENDIENTE: 'Pendiente',
+  EN_PROCESO: 'En_Proceso',
+  COMPLETADO: 'Completado',
+  INCIDENCIA: 'Incidencia'
+};
+
+const TIPOS_PASO = {
+  OPERATIVO: 'OPERATIVO',
+  RETAL: 'RETAL',
+  VALIDACION: 'VALIDACION'
+};
+
+const ESTADOS_TAREA = {
+  PENDIENTE: 'Pendiente',
+  HECHA: 'Hecha',
+  INCIDENCIA: 'Incidencia',
+  REABIERTA: 'Reabierta',
+  OMITIDA: 'Omitida'
+};
+
+const ORIGENES_TAREA = {
+  PLANIFICADA: 'Planificada',
+  RETRABAJO: 'Retrabajo'
+};
+
+const ALCANCES_PLANTILLA = {
+  TRABAJO: 'TRABAJO',
+  BARRA_CORTE: 'BARRA_CORTE',
+  LOTE_MAQUINA: 'LOTE_MAQUINA',
+  VENTANA: 'VENTANA',
+  CIERRE_FASE: 'CIERRE_FASE'
+};
+
+const CONDICIONES_PLANTILLA = {
+  SIEMPRE: 'SIEMPRE',
+  SOLO_COMPACTO: 'SOLO_COMPACTO',
+  SOLO_2_HOJAS: 'SOLO_2_HOJAS',
+  SI_SOLAPE: 'SI_SOLAPE'
 };
 
 const MODOS_EJECUCION = {
@@ -285,7 +427,6 @@ const TODOS_PERFILES = [
 ];
 
 // --- PRESUPUESTOS DE TIEMPO (SEGUNDOS) ---
-// Pensados para mantenerse cómodamente por debajo del timeout de Bots de AppSheet.
 const TIEMPO_TOTAL_MODO_SOLO_SEG = 90;
 const TIEMPO_LIMITE_POR_INTENTO_PRODUCCION_SEG = 45;
 const LOCK_TIMEOUT_MS = 30000;

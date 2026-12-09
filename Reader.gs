@@ -1,13 +1,12 @@
 /**
  * ==============================================================================
  * ARCHIVO: Reader.gs
- * Lectura de Configuración, Inventario y Cortes Pendientes (por cabeceras)
+ * Lectura de Configuración, Trabajos, Inventario, Plantillas, Guías y Ventanas
  * ==============================================================================
  */
 
 /**
  * Lee la hoja 'Configuración' por cabeceras (Clave, Valor) y valida parámetros críticos.
- * Corrige el doble descuento de Desperdicio_por_Corte:
  * Longitud_Util = Longitud_Barra_Nueva - Saneo (el disco se suma en cada corte).
  */
 function leerConfiguracion(ss) {
@@ -42,15 +41,86 @@ function leerConfiguracion(ss) {
     throw new Error(`Faltan valores clave en '${HOJAS.CONFIG}': ${faltantes.join(', ')}`);
   }
 
-  // Longitud útil tras el saneo inicial de barra nueva.
-  // El desperdicio del disco (Desperdicio_por_Corte) se aplica por cada corte en Optimizer y PlanWriter.
   configObj.Longitud_Util = configObj.Longitud_Barra_Nueva - configObj.Saneo;
-
   console.log(
     `[Reader] Config cargada: Barra=${configObj.Longitud_Barra_Nueva}mm, Saneo=${configObj.Saneo}mm, ` +
     `Disco=${configObj.Desperdicio_por_Corte}mm -> Longitud Útil=${configObj.Longitud_Util}mm`
   );
   return configObj;
+}
+
+/**
+ * Busca una cabecera de trabajo en la tabla 'Trabajos' por ID_Trabajo.
+ */
+function leerTrabajoPorId(ss, idTrabajo) {
+  const hoja = getSheetOrThrow(ss, HOJAS.TRABAJOS);
+  const tabla = readTable(hoja, [
+    COLS_TRABAJOS.ID_TRABAJO,
+    COLS_TRABAJOS.NOMBRE_PROYECTO,
+    COLS_TRABAJOS.MODO_EJECUCION,
+    COLS_TRABAJOS.ESTADO_TRABAJO
+  ]);
+
+  const idBuscado = limpiarTexto(idTrabajo);
+  const trabajo = tabla.rows.find(
+    r => limpiarTexto(r[COLS_TRABAJOS.ID_TRABAJO]) === idBuscado
+  );
+  return { hoja: hoja, headerMap: tabla.headerMap, trabajo: trabajo || null };
+}
+
+/**
+ * Lee las plantillas de tareas activas para una serie, ordenadas por Orden_Base ASC.
+ */
+function leerPlantillaTareas(ss, serie) {
+  const hoja = getSheetOrThrow(ss, HOJAS.PLANTILLA_TAREAS);
+  const tabla = readTable(hoja, [
+    COLS_PLANTILLA.ID_PLANTILLA,
+    COLS_PLANTILLA.SERIE,
+    COLS_PLANTILLA.ORDEN_BASE,
+    COLS_PLANTILLA.FASE,
+    COLS_PLANTILLA.ESTACION,
+    COLS_PLANTILLA.ALCANCE,
+    COLS_PLANTILLA.TIPO_BLOQUE,
+    COLS_PLANTILLA.TIPO_PASO,
+    COLS_PLANTILLA.CONDICION,
+    COLS_PLANTILLA.TITULO_PLANTILLA,
+    COLS_PLANTILLA.ACTIVO
+  ]);
+
+  const serieFiltro = limpiarTexto(serie).toUpperCase();
+  const activas = tabla.rows.filter(r => {
+    const activo = limpiarTexto(r[COLS_PLANTILLA.ACTIVO]).toUpperCase();
+    if (activo !== 'SI' && activo !== 'TRUE' && activo !== '1') return false;
+    if (serieFiltro !== '') {
+      const sFila = limpiarTexto(r[COLS_PLANTILLA.SERIE]).toUpperCase();
+      if (sFila !== serieFiltro && sFila !== 'TODAS') return false;
+    }
+    return true;
+  });
+
+  activas.sort((a, b) => {
+    const oa = parseNumero(a[COLS_PLANTILLA.ORDEN_BASE]) || 0;
+    const ob = parseNumero(b[COLS_PLANTILLA.ORDEN_BASE]) || 0;
+    return oa - ob;
+  });
+
+  return activas;
+}
+
+/**
+ * Lee el catálogo de guías técnicas como Map(ID_Guia -> objeto).
+ */
+function leerGuiasTecnicas(ss) {
+  const mapa = new Map();
+  const hoja = ss.getSheetByName(HOJAS.GUIAS);
+  if (!hoja) return mapa;
+
+  const tabla = readTable(hoja, [COLS_GUIAS.ID_GUIA, COLS_GUIAS.TITULO]);
+  tabla.rows.forEach(r => {
+    const id = limpiarTexto(r[COLS_GUIAS.ID_GUIA]);
+    if (id) mapa.set(id, r);
+  });
+  return mapa;
 }
 
 /**
@@ -111,10 +181,10 @@ function esVentanaPendiente(ventana) {
 }
 
 /**
- * Lee todas las ventanas pendientes de 'Corredera_GP-60' en una sola lectura.
- * Si se indica `nombreProyecto`, filtra solo las de ese proyecto.
+ * Lee ventanas pendientes de 'Corredera_GP-60' en una sola lectura.
+ * Acepta un string (nombreProyecto) o un objeto { idTrabajo, nombreProyecto }.
  */
-function leerVentanasPendientes(ss, nombreProyecto) {
+function leerVentanasPendientes(ss, filtro) {
   const hojaDatos = getSheetOrThrow(ss, HOJAS.VENTANAS_GP60);
   const tabla = readTable(hojaDatos, [
     COLS_VENTANAS.ID_VENTANA,
@@ -127,9 +197,17 @@ function leerVentanasPendientes(ss, nombreProyecto) {
     COLS_VENTANAS.ESTADO_VENTANA
   ]);
 
-  const filtroProyecto = limpiarTexto(nombreProyecto).toUpperCase();
-  const pendientes = [];
+  let filtroIdTrabajo = '';
+  let filtroProyecto = '';
 
+  if (typeof filtro === 'string') {
+    filtroProyecto = limpiarTexto(filtro).toUpperCase();
+  } else if (filtro && typeof filtro === 'object') {
+    filtroIdTrabajo = limpiarTexto(filtro.idTrabajo).toUpperCase();
+    filtroProyecto = limpiarTexto(filtro.nombreProyecto).toUpperCase();
+  }
+
+  const pendientes = [];
   tabla.rows.forEach(fila => {
     if (!esVentanaPendiente(fila)) return;
 
@@ -138,7 +216,17 @@ function leerVentanasPendientes(ss, nombreProyecto) {
     const alto = parseNumero(fila[COLS_VENTANAS.ALTO_LUZ]);
     if (!id || isNaN(ancho) || ancho <= 0 || isNaN(alto) || alto <= 0) return;
 
-    if (filtroProyecto !== '') {
+    if (filtroIdTrabajo !== '') {
+      const idTrbFila = limpiarTexto(fila[COLS_VENTANAS.ID_TRABAJO]).toUpperCase();
+      if (idTrbFila !== '') {
+        if (idTrbFila !== filtroIdTrabajo) return;
+      } else if (filtroProyecto !== '') {
+        const proyFila = limpiarTexto(fila[COLS_VENTANAS.NOMBRE_PROYECTO]).toUpperCase();
+        if (proyFila !== filtroProyecto) return;
+      } else {
+        return;
+      }
+    } else if (filtroProyecto !== '') {
       const proyFila = limpiarTexto(fila[COLS_VENTANAS.NOMBRE_PROYECTO]).toUpperCase();
       if (proyFila !== filtroProyecto) return;
     }
@@ -151,7 +239,7 @@ function leerVentanasPendientes(ss, nombreProyecto) {
 
 /**
  * Extrae y multiplica los cortes pendientes para un perfil dado a partir de
- * la lista en memoria de ventanas pendientes (evita lecturas repetidas a Sheets).
+ * la lista en memoria de ventanas pendientes.
  */
 function extraerCortesPorPerfil(ventanas, configPerfil) {
   const cortes = [];

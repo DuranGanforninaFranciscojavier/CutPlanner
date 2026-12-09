@@ -144,7 +144,7 @@ function actualizarInventario(ss, materialUsado, nuevosRestos) {
     nuevaFila[COLS_INVENTARIO.FECHA_CREACION] = fechaHoy;
 
     filasResultantes.push(nuevaFila);
-    restosCreados.push(nuevaFila);
+    restosCreados.push(Object.assign({ _idBarraPlan: resto.idBarraPlan || '' }, nuevaFila));
   });
 
   // 4. Persistencia atómica en bloque

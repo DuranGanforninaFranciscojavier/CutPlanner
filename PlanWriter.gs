@@ -3,8 +3,7 @@
  * ARCHIVO: PlanWriter.gs
  * Escritura relacional del plan de corte en Plan_Barras y Plan_Cortes_Detalle
  * ==============================================================================
- * Sin colores, sin celdas combinadas y sin listas concatenadas en texto:
- * - Plan_Barras: 1 fila por barra asignada (PK única ID_Barra_Plan).
+ * - Plan_Barras: 1 fila por barra asignada (PK única ID_Barra_Plan + ID_Trabajo).
  * - Plan_Cortes_Detalle: 1 fila por pieza/corte individual (PK única ID_Corte).
  */
 
@@ -21,7 +20,6 @@ function clasificarResto(restoMm, limites) {
   if (restoMm >= limites.limiteRetal) {
     return CLASIFICACIONES_RESTO.RETAL;
   }
-  // Caso borde (si alguna solución forzada cayese en zona muerta)
   return CLASIFICACIONES_RESTO.DESECHABLE;
 }
 
@@ -39,13 +37,13 @@ function calcularRestoRealBarra(barra, config) {
 
 /**
  * Escribe las barras y los cortes individuales de un perfil en sus tablas relacionales.
- *
- * @returns {{nuevosRestos: Array, materialUsado: Array, barrasCreadas: number, cortesCreados: number}}
+ * Devuelve también las filas registradas en memoria para alimentar a TaskCompiler.gs.
  */
 function escribirPlanRelacional(ss, params) {
   const solucion = params.solucion;
   const configPerfil = params.configPerfil;
   const idLote = params.idLote;
+  const idTrabajo = limpiarTexto(params.idTrabajo);
   const nombreProyecto = params.nombreProyecto;
   const modoEjecucion = params.modoEjecucion;
   const config = params.config;
@@ -76,6 +74,7 @@ function escribirPlanRelacional(ss, params) {
       clasificacion === CLASIFICACIONES_RESTO.ALMACENABLE
     ) {
       nuevosRestos.push({
+        idBarraPlan: idBarraPlan,
         perfil: configPerfil.nombre,
         longitud: restoMm,
         tipo:
@@ -88,6 +87,7 @@ function escribirPlanRelacional(ss, params) {
     const filaBarra = {};
     filaBarra[COLS_PLAN_BARRAS.ID_BARRA_PLAN] = idBarraPlan;
     filaBarra[COLS_PLAN_BARRAS.ID_LOTE] = idLote;
+    filaBarra[COLS_PLAN_BARRAS.ID_TRABAJO] = idTrabajo;
     filaBarra[COLS_PLAN_BARRAS.NOMBRE_PROYECTO] = nombreProyecto;
     filaBarra[COLS_PLAN_BARRAS.SERIE] = barra.serie || configPerfil.serie;
     filaBarra[COLS_PLAN_BARRAS.PERFIL] = configPerfil.nombre;
@@ -100,6 +100,8 @@ function escribirPlanRelacional(ss, params) {
     filaBarra[COLS_PLAN_BARRAS.MODO_EJECUCION] = modoEjecucion;
     filaBarra[COLS_PLAN_BARRAS.ESTADO_BARRA] = ESTADOS_BARRA.PENDIENTE;
     filaBarra[COLS_PLAN_BARRAS.FECHA_PLAN] = fechaPlan;
+    filaBarra[COLS_PLAN_BARRAS.ID_MATERIAL_REAL] = '';
+    filaBarra[COLS_PLAN_BARRAS.NOTA_MATERIAL] = '';
     filasBarras.push(filaBarra);
 
     barra.cortes.forEach((corte, idxCorte) => {
@@ -109,6 +111,7 @@ function escribirPlanRelacional(ss, params) {
       const filaCorte = {};
       filaCorte[COLS_PLAN_DETALLE.ID_CORTE] = idCorte;
       filaCorte[COLS_PLAN_DETALLE.ID_BARRA_PLAN] = idBarraPlan;
+      filaCorte[COLS_PLAN_DETALLE.ID_TRABAJO] = idTrabajo;
       filaCorte[COLS_PLAN_DETALLE.ID_VENTANA] = corte.idVentana;
       filaCorte[COLS_PLAN_DETALLE.NOMBRE_PROYECTO] = corte.proyecto || nombreProyecto;
       filaCorte[COLS_PLAN_DETALLE.ETIQUETA_VENTANA] = corte.etiqueta;
@@ -145,6 +148,8 @@ function escribirPlanRelacional(ss, params) {
   return {
     nuevosRestos: nuevosRestos,
     materialUsado: materialUsado,
+    barrasRegistradas: filasBarras,
+    cortesRegistrados: filasCortes,
     barrasCreadas: barrasCreadas,
     cortesCreados: cortesCreados
   };
