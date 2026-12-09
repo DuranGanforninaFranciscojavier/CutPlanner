@@ -1,34 +1,44 @@
 /**
- * ===============================================
+ * ==============================================================================
  * ARCHIVO: Workflow.gs
- * Gestión del Flujo de Trabajo (Marcar como Hecho)
- * ===============================================
+ * Gestión de transiciones de estado de ventanas (por cabeceras)
+ * ==============================================================================
  */
 
-function marcarCortesComoHechos(hojaDatos, todosLosIdsParaMarcar) { 
-  const idsAMarcar = new Set(todosLosIdsParaMarcar);
-  const ultimaFila = hojaDatos.getLastRow();
-  
-  if (ultimaFila < FILA_INICIO_DATOS) return;
+/**
+ * Actualiza Estado_Ventana para el conjunto de Id_Ventana indicado.
+ *
+ * @param {GoogleAppsScript.Spreadsheet.Spreadsheet} ss
+ * @param {Array<string>} idsVentana
+ * @param {string} nuevoEstado - Valor de ESTADOS_VENTANA (ej. 'Planificada').
+ * @returns {number} Cantidad de ventanas actualizadas.
+ */
+function actualizarEstadoVentanas(ss, idsVentana, nuevoEstado) {
+  if (!idsVentana || idsVentana.length === 0) return 0;
 
-  const rangoIDs = hojaDatos.getRange(COLUMNA_ID_LETRA + FILA_INICIO_DATOS + ":" + COLUMNA_ID_LETRA + ultimaFila).getValues();
-  const rangoHecho = hojaDatos.getRange(COLUMNA_HECHO_LETRA + FILA_INICIO_DATOS + ":" + COLUMNA_HECHO_LETRA + ultimaFila);  const valoresHecho = rangoHecho.getValues();
-  
-  let cambios = false;
-  let trabajosMarcados = 0;
+  const idsSet = new Set(idsVentana.map(id => limpiarTexto(id)).filter(Boolean));
+  if (idsSet.size === 0) return 0;
 
-  for (let i = 0; i < rangoIDs.length; i++) {
-    const idFila = rangoIDs[i][0];
-      if (idsAMarcar.has(idFila) && (valoresHecho[i][0] !== true)) {
-      valoresHecho[i][0] = true; // Marcamos el check
-      cambios = true;
-   }
-  }
+  const hojaDatos = getSheetOrThrow(ss, HOJAS.VENTANAS_GP60);
+  const tabla = readTable(hojaDatos, [
+    COLS_VENTANAS.ID_VENTANA,
+    COLS_VENTANAS.ESTADO_VENTANA
+  ]);
 
-  if (cambios) {
-    rangoHecho.setValues(valoresHecho);
-    console.log(`[Marcado] ${trabajosMarcados} filas de trabajo marcadas como HECHAS.`);
-  } else {
-    console.log(`[Marcado] No se encontraron nuevos trabajos para marcar.`);
-  }
+  let actualizadas = 0;
+  tabla.rows.forEach(fila => {
+    const idFila = limpiarTexto(fila[COLS_VENTANAS.ID_VENTANA]);
+    if (!idsSet.has(idFila)) return;
+
+    const estadoActual = limpiarTexto(fila[COLS_VENTANAS.ESTADO_VENTANA]);
+    if (estadoActual !== nuevoEstado) {
+      const patch = {};
+      patch[COLS_VENTANAS.ESTADO_VENTANA] = nuevoEstado;
+      updateRowByRowNum(hojaDatos, fila._row, patch, tabla.headerMap);
+      actualizadas++;
+    }
+  });
+
+  console.log(`[Workflow] ${actualizadas} ventanas actualizadas a "${nuevoEstado}".`);
+  return actualizadas;
 }

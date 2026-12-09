@@ -1,74 +1,33 @@
-# CutPlanner
-Gestión de inventario y planificación de cortes para ventanas, persianas, mosquiteras y similares.
-# 🏭 CutPlanner - Sistema de Optimización de Cortes e Inventario
+# CutPlanner v4 — Backend Headless para AppSheet + Google Sheets
 
-**CutPlanner** es una solución avanzada de gestión de producción para talleres de carpintería de aluminio y PVC. Desarrollado en **Google Apps Script**, se integra directamente en Google Sheets para calcular la forma más eficiente de cortar perfiles, gestionar el stock real y reutilizar retales (sobrantes útiles).
+Motor de cálculo de despieces, optimización de cortes 1D y gestión de inventario para carpintería de aluminio/PVC (**Serie GP60**), diseñado como backend sobre la hoja de cálculo **`Trabajos e Inventario`** y consumido desde **AppSheet**.
 
-## 🚀 Características Principales
+## Arquitectura
 
-* **Motor de Optimización Inteligente:** Utiliza un algoritmo de búsqueda en haz (*Beam Search*) con "Paciencia Dinámica" para encontrar el equilibrio entre el desperdicio mínimo y el tiempo de cálculo.
-* **Lógica de "Coste Progresivo":** El sistema prioriza gastar retales viejos antes que abrir barras nuevas.
-* **Gestión de Retales:** Identifica automáticamente los sobrantes útiles, les asigna un ID único y los guarda en el inventario para futuros trabajos.
-* **Filtrado Avanzado de Perfiles:** Soporte nativo para lógicas complejas como perfiles **H10 vs H18** y diferenciación de marcos (Izquierda/Derecha en Compactos).
-* **Dos Modos de Operación:**
-    * `🧮 Modo Solo`: Simulación de cortes para presupuestos sin afectar el stock.
-    * `▶️ Modo Producción`: Ejecuta cortes, descuenta material del inventario y guarda retales.
+Sin lógica visual ni dependencias de formato en hojas: todas las tablas se leen y escriben exclusivamente por **nombre de cabecera (Fila 1)**.
 
-## 📂 Estructura del Proyecto
+* **`Config.gs`**: Nombres de hojas, constantes de cabeceras, enumeraciones de estado y catálogo `TODOS_PERFILES` (con códigos de etiqueta únicos, claves de stock mínimo y soporte de zona muerta por perfil).
+* **`SheetDB.gs`**: Capa genérica de lectura/escritura por cabeceras (`getHeaderMap`, `readTable`, `appendObjects`, `updateRowByRowNum`, `replaceTableRows`).
+* **`Calculos.gs`**: Motor puro de fórmulas de despiece GP-60 (**Opción B**: cero fórmulas en celdas de Google Sheets). Calcula `Ancho_Corte`, `Alto_Corte`, perfiles (`2 Hojas` y `Compacto`), cristales y `Medio_Hoja_Lateral`.
+* **`Reader.gs`**: Lectura de `Configuración`, `Inventario` y ventanas pendientes de `Corredera_GP-60`.
+* **`Optimizer.gs`**: Motor de optimización 1D (`findSolution_v31`) mediante *Beam Search* con paciencia dinámica y modelo de puntuación progresivo (*Menos es Más*).
+* **`InventoryManager.gs`**: Descuento transaccional de stock por `ID_Material`, compactación de restos agotados, alta de retales/almacenables con prefijos únicos (`MLGI`/`MLGD` diferenciados) y control de stock mínimo.
+* **`PlanWriter.gs`**: Escritura relacional en `Plan_Barras` (1 fila = 1 barra) y `Plan_Cortes_Detalle` (1 fila = 1 corte individual).
+* **`Workflow.gs`**: Transiciones de `Estado_Ventana` por cabecera (`Pendiente` → `Planificada` → `Cortada` → `Finalizada`).
+* **`Main.gs`**: Puntos de entrada *headless* para **AppSheet Automation Bots** (`Call a script`) con `LockService` + envoltorio de menú opcional para escritorio.
 
-El código está modularizado en los siguientes archivos:
+## Tablas en `Trabajos e Inventario`
 
-* **`Main.gs`**: Punto de entrada. Crea el menú "Gestión de Inventario" y orquesta los modos de ejecución.
-* **`Optimizer.gs`**: El "cerebro" del sistema. Contiene la lógica heurística, el sistema de puntuación (Juez) y el control de *timeout* de Google.
-* **`Reader.gs`**: Se encarga de leer la hoja de datos, filtrar por tipos de ventana (Compacto, 2 Hojas) y parsear la configuración.
-* **`InventoryManager.gs`**: Gestiona las altas/bajas en la hoja 'Inventario', limpieza de filas vacías y generación de IDs para retales.
-* **`Config.gs`**: Define los perfiles (colores, columnas, multiplicadores) y parámetros globales del sistema.
-* **`Workflow.gs`**: Controla el flujo de la hoja de cálculo (marcar casillas de verificación como "Hecho").
-* **`Visuals.gs` / `ReportWriter.gs`**: (Opcionales) Generación de informes visuales y resumen de materiales.
+| Pestaña | Función | Clave Primaria |
+| :--- | :--- | :--- |
+| `Configuración` | Parámetros globales y stocks mínimos | `Clave` |
+| `Corredera_GP-60` | Ventanas y despieces calculados (valores puros) | `Id_Ventana` |
+| `Plan_Barras` | Barras físicas o virtuales asignadas por lote | `ID_Barra_Plan` |
+| `Plan_Cortes_Detalle` | Cortes individuales listos para agrupar y marcar en AppSheet | `ID_Corte` |
+| `Inventario` | Stock de barras nuevas, retales y almacenables | `ID_Material` |
 
-## ⚙️ Configuración
+## Puntos de entrada para AppSheet Bots
 
-El sistema se alimenta de la hoja **`Configuración`**, donde se definen parámetros críticos:
-
-| Parámetro | Descripción |
-| :--- | :--- |
-| `Longitud_Barra_Nueva` | Largo estándar del material (ej. 6500mm). |
-| `Saneo` | Material descartado al inicio de la barra (ej. 40mm). |
-| `Desperdicio_por_Corte` | Grosor del disco de corte (ej. 4mm). |
-| `Limite_Retal` | Longitud mínima para guardar un sobrante (ej. 1000mm). |
-| `Limite_Desechable` | Longitud máxima para considerar basura (ej. 200mm). |
-
-### Definición de Perfiles (`Config.gs`)
-Los perfiles se configuran en el objeto `TODOS_PERFILES`. Cada perfil incluye:
-* `id`: Identificador único para el inventario.
-* `columna`: Columna de la hoja de datos de donde lee la medida.
-* `tipoRequerido`: (Opcional) Filtra cortes según el tipo de ventana (ej. `["Compacto"]` o `["2 Hojas"]`).
-
-## 🛠️ Instalación y Uso
-
-1.  **Requisitos:** Una hoja de cálculo de Google con las pestañas: `Inventario`, `Configuración`, `Corredera_GP-60` (Datos) y `Plan_Cortes` (Histórico).
-2.  **Instalación:** Copiar los archivos `.gs` al editor de Apps Script asociado a la hoja.
-3.  **Ejecución:**
-    * Recargar la hoja de cálculo.
-    * Aparecerá un nuevo menú en la barra superior: **🏭 Gestión de Inventario**.
-
-### Opciones del Menú
-
-* **▶️ PRODUCCIÓN (Usa Stock y Actualiza):**
-    * Lee los cortes pendientes (checkbox desmarcado).
-    * Busca material en el inventario real. Si falta, sugiere compra.
-    * Genera el plan de corte, actualiza el stock y marca los trabajos como realizados.
-* **🧮 MODO SOLO (Solo Calcular):**
-    * Calcula las necesidades teóricas usando stock infinito.
-    * Ideal para estimar materiales antes de aceptar un pedido.
-* **🔄 Recalcular Todo / 👁️ Cambiar Vista:** Herramientas de utilidad para refrescar datos.
-
-## 🧠 Lógica del Algoritmo
-
-El optimizador (`Optimizer.gs`) puntúa cada posible corte basándose en:
-1.  **Aprovechamiento:** ¿Cuánto material sobra? (Prefiere sobrantes muy grandes o nulos).
-2.  **Penalización de "Zona Muerta":** Evita generar retales inútiles (entre 20cm y 1m).
-3.  **Prioridad de Retales:** Penaliza el uso de barras nuevas si existen retales compatibles en el inventario.
-
----
-*CutPlanner v2.0 - Optimización de procesos para carpintería.*
+* **`recalcularVentana(idVentana)`**: Recalcula y persiste el despiece de una ventana concreta al crear/editar desde AppSheet.
+* **`recalcularProyecto(nombreProyecto, soloPendientes)`**: Recalcula en bloque las ventanas de un proyecto.
+* **`optimizarProyecto(nombreProyecto, modo)`**: Ejecuta la optimización en modo `'MODO_SOLO'` o `'PRODUCCION'`, escribe `Plan_Barras` y `Plan_Cortes_Detalle`, actualiza `Inventario` (en producción), marca las ventanas como `'Planificada'` y devuelve un resumen JSON estructurado.

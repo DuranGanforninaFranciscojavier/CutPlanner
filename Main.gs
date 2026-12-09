@@ -1,316 +1,378 @@
 /**
- * ===============================================
+ * ==============================================================================
  * ARCHIVO: Main.gs
- * Punto de entrada y Orquestación Principal
- * ===============================================
+ * Orquestación Headless para AppSheet Bots + Envoltorio manual opcional
+ * ==============================================================================
+ * Puntos de entrada principales para AppSheet Automation ("Call a script"):
+ *  - recalcularVentana(idVentana)
+ *  - recalcularProyecto(nombreProyecto)
+ *  - optimizarProyecto(nombreProyecto, modo)  // modo: 'PRODUCCION' | 'MODO_SOLO'
+ *
+ * Ninguna función del core usa SpreadsheetApp.getUi(), garantizando compatibilidad
+ * total con ejecuciones en segundo plano desde AppSheet.
  */
+
+// ==============================================================================
+// SECCIÓN 1: API HEADLESS PARA APPSHEET BOTS
+// ==============================================================================
+
+/**
+ * Recalcula el despiece completo (perfiles, cristales, MHL) de una ventana.
+ * Ideal para Bot de AppSheet al añadir o editar una fila en Corredera_GP-60.
+ *
+ * @param {string} idVentana - Clave primaria Id_Ventana.
+ * @returns {Object} Resultado JSON-serializable.
+ */
+function recalcularVentana(idVentana) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_TIMEOUT_MS);
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const res = recalcularVentanaEnHoja(ss, idVentana);
+    SpreadsheetApp.flush();
+    return res;
+  } catch (e) {
+    console.error('[recalcularVentana] Error:', e);
+    return { ok: false, idVentana: idVentana, error: e.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Recalcula todas las ventanas de un proyecto (o todas las pendientes si se omite).
+ *
+ * @param {string=} nombreProyecto
+ * @param {boolean=} soloPendientes - Por defecto false si se indica proyecto, true si se omite.
+ * @returns {Object}
+ */
+function recalcularProyecto(nombreProyecto, soloPendientes) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_TIMEOUT_MS);
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const filtroSoloPend =
+      soloPendientes !== undefined ? Boolean(soloPendientes) : limpiarTexto(nombreProyecto) === '';
+    const res = recalcularVentanasEnHoja(ss, nombreProyecto || '', filtroSoloPend);
+    SpreadsheetApp.flush();
+    return res;
+  } catch (e) {
+    console.error('[recalcularProyecto] Error:', e);
+    return { ok: false, actualizadas: 0, errores: [e.message] };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Optimiza los cortes de todas las ventanas pendientes de un proyecto (o de todos
+ * los pendientes si nombreProyecto está vacío), escribe Plan_Barras y
+ * Plan_Cortes_Detalle, actualiza Inventario en modo PRODUCCION y marca las
+ * ventanas procesadas como 'Planificada'.
+ *
+ * @param {string=} nombreProyecto - Nombre del proyecto a optimizar (opcional).
+ * @param {string=} modo           - 'PRODUCCION' o 'MODO_SOLO' (por defecto 'MODO_SOLO').
+ * @returns {Object} Resumen estructurado del lote ejecutado.
+ */
+function optimizarProyecto(nombreProyecto, modo) {
+  const horaInicio = new Date();
+  const modoNorm =
+    limpiarTexto(modo).toUpperCase() === MODOS_EJECUCION.PRODUCCION
+      ? MODOS_EJECUCION.PRODUCCION
+      : MODOS_EJECUCION.MODO_SOLO;
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(LOCK_TIMEOUT_MS);
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const config = leerConfiguracion(ss);
+    const fechaPlan = new Date();
+    const idLote = `LOTE-${Utilities.formatDate(fechaPlan, Session.getScriptTimeZone(), 'yyMMdd-HHmmss')}`;
+
+    // 1. Leer ventanas pendientes
+    let lectura = leerVentanasPendientes(ss, nombreProyecto);
+    if (lectura.ventanas.length === 0) {
+      return {
+        ok: true,
+        idLote: idLote,
+        proyecto: limpiarTexto(nombreProyecto) || 'TODOS',
+        modo: modoNorm,
+        ventanasProcesadas: 0,
+        perfilesProcesados: 0,
+        barrasGeneradas: 0,
+        cortesGenerados: 0,
+        resumenCompra: {},
+        alertas: ['No se encontraron ventanas pendientes para optimizar.'],
+        tiempoSeg: Number(((new Date() - horaInicio) / 1000).toFixed(1))
+      };
+    }
+
+    // 2. Asegurar que todas las ventanas pendientes tienen el despiece calculado (Opción B)
+    let huboRecalculos = false;
+    const alertas = [];
+    lectura.ventanas.forEach(v => {
+      if (!ventanaTieneDespieceCalculado(v)) {
+        const calc = calcularDespieceVentana(v, config);
+        if (calc.ok) {
+          const patch = Object.assign({}, calc.valores);
+          if (limpiarTexto(v[COLS_VENTANAS.SERIE]) === '') {
+            patch[COLS_VENTANAS.SERIE] = SERIE_GP60;
+          }
+          updateRowByRowNum(lectura.hoja, v._row, patch, lectura.headerMap);
+          Object.assign(v, patch);
+          huboRecalculos = true;
+        } else {
+          alertas.push(`Ventana ${v[COLS_VENTANAS.ID_VENTANA]} omitida: ${calc.error}`);
+        }
+      }
+    });
+    if (huboRecalculos) {
+      SpreadsheetApp.flush();
+    }
+
+    // Nombre efectivo de proyecto para el lote
+    const proyectoEfectivo =
+      limpiarTexto(nombreProyecto) ||
+      limpiarTexto(lectura.ventanas[0][COLS_VENTANAS.NOMBRE_PROYECTO]) ||
+      'SIN_PROYECTO';
+
+    // 3. Preparar tareas por perfil (una sola lectura de ventanas)
+    const tareas = [];
+    TODOS_PERFILES.forEach(configPerfil => {
+      const trabajo = extraerCortesPorPerfil(lectura.ventanas, configPerfil);
+      if (trabajo.cortes.length > 0) {
+        const longitudTotal = trabajo.cortes.reduce((sum, c) => sum + c.medida, 0);
+        tareas.push({
+          configPerfil: configPerfil,
+          cortes: trabajo.cortes,
+          huella: trabajo.huella,
+          longitudTotal: longitudTotal
+        });
+      }
+    });
+
+    if (tareas.length === 0) {
+      return {
+        ok: true,
+        idLote: idLote,
+        proyecto: proyectoEfectivo,
+        modo: modoNorm,
+        ventanasProcesadas: 0,
+        perfilesProcesados: 0,
+        barrasGeneradas: 0,
+        cortesGenerados: 0,
+        resumenCompra: {},
+        alertas: alertas.length > 0 ? alertas : ['Las ventanas pendientes no generaron cortes válidos.'],
+        tiempoSeg: Number(((new Date() - horaInicio) / 1000).toFixed(1))
+      };
+    }
+
+    // Ordenar de menor a mayor complejidad y repartir presupuesto de tiempo en MODO_SOLO
+    tareas.sort((a, b) => a.cortes.length - b.cortes.length);
+    if (modoNorm === MODOS_EJECUCION.MODO_SOLO) {
+      let pesoTotal = 0;
+      tareas.forEach(t => {
+        t.peso = t.cortes.length * t.cortes.length;
+        pesoTotal += t.peso;
+      });
+      tareas.forEach(t => {
+        t.tiempoAsignado = Math.max(8, Math.round((t.peso / pesoTotal) * TIEMPO_TOTAL_MODO_SOLO_SEG));
+      });
+    }
+
+    // 4. Cargar inventario si estamos en modo PRODUCCION
+    const inventarioCompleto = modoNorm === MODOS_EJECUCION.PRODUCCION ? leerInventario(ss) : [];
+
+    // 5. Ejecutar optimización por perfil
+    let perfilesProcesados = 0;
+    let barrasGeneradas = 0;
+    let cortesGenerados = 0;
+    const resumenCompra = {};
+    const idsVentanasProcesadas = new Set();
+    const materialUsadoTotal = [];
+    const nuevosRestosTotal = [];
+
+    for (let i = 0; i < tareas.length; i++) {
+      const tarea = tareas[i];
+      const configPerfil = tarea.configPerfil;
+      let solucionFinal = null;
+      let barrasVirtualesNecesarias = 0;
+
+      if (modoNorm === MODOS_EJECUCION.MODO_SOLO) {
+        const barrasMinimas = Math.ceil(tarea.longitudTotal / config.Longitud_Util);
+        const barrasAIntentar = Math.max(2, barrasMinimas * 2);
+        const stockVirtual = [];
+        for (let b = 1; b <= barrasAIntentar; b++) {
+          stockVirtual.push(crearBarraVirtual(configPerfil, b, config));
+        }
+        solucionFinal = findSolution_v31(
+          tarea.cortes,
+          stockVirtual,
+          tarea.tiempoAsignado,
+          config,
+          configPerfil
+        );
+        if (solucionFinal) {
+          barrasVirtualesNecesarias = solucionFinal.filter(b => b.esVirtual).length;
+        }
+      } else {
+        const stockPerfil = sortStock(
+          inventarioCompleto.filter(item => item.perfil === configPerfil.nombre)
+        );
+        const stockIntento = [...stockPerfil];
+        const limiteVirtuales = tarea.cortes.length + 2;
+
+        while (solucionFinal === null && barrasVirtualesNecesarias <= limiteVirtuales) {
+          const intento = findSolution_v31(
+            tarea.cortes,
+            stockIntento,
+            TIEMPO_LIMITE_POR_INTENTO_PRODUCCION_SEG,
+            config,
+            configPerfil
+          );
+          if (intento) {
+            solucionFinal = intento;
+          } else {
+            barrasVirtualesNecesarias++;
+            if (barrasVirtualesNecesarias > limiteVirtuales) break;
+            stockIntento.push(crearBarraVirtual(configPerfil, barrasVirtualesNecesarias, config));
+          }
+        }
+      }
+
+      if (!solucionFinal) {
+        alertas.push(`Sin solución para ${configPerfil.nombre} (${tarea.cortes.length} cortes).`);
+        continue;
+      }
+
+      if (barrasVirtualesNecesarias > 0) {
+        resumenCompra[configPerfil.nombre] = barrasVirtualesNecesarias;
+        if (modoNorm === MODOS_EJECUCION.PRODUCCION) {
+          alertas.push(
+            `${configPerfil.nombre}: faltaron ${barrasVirtualesNecesarias} barra(s) nueva(s) en stock.`
+          );
+        }
+      }
+
+      const resultadoEscritura = escribirPlanRelacional(ss, {
+        solucion: solucionFinal,
+        configPerfil: configPerfil,
+        idLote: idLote,
+        nombreProyecto: proyectoEfectivo,
+        modoEjecucion: modoNorm,
+        config: config,
+        fechaPlan: fechaPlan
+      });
+
+      barrasGeneradas += resultadoEscritura.barrasCreadas;
+      cortesGenerados += resultadoEscritura.cortesCreados;
+      materialUsadoTotal.push(...resultadoEscritura.materialUsado);
+      nuevosRestosTotal.push(...resultadoEscritura.nuevosRestos);
+      tarea.cortes.forEach(c => idsVentanasProcesadas.add(c.idVentana));
+      perfilesProcesados++;
+    }
+
+    // 6. Actualizar inventario en bloque (solo en PRODUCCION) y revisar stock mínimo
+    if (modoNorm === MODOS_EJECUCION.PRODUCCION && perfilesProcesados > 0) {
+      actualizarInventario(ss, materialUsadoTotal, nuevosRestosTotal);
+      tareas.forEach(t => {
+        const avisoStock = comprobarStockMinimo(ss, t.configPerfil, config);
+        if (avisoStock) alertas.push(avisoStock);
+      });
+    }
+
+    // 7. Marcar ventanas procesadas como 'Planificada'
+    const ventanasMarcadas = actualizarEstadoVentanas(
+      ss,
+      Array.from(idsVentanasProcesadas),
+      ESTADOS_VENTANA.PLANIFICADA
+    );
+
+    SpreadsheetApp.flush();
+
+    const tiempoSeg = Number(((new Date() - horaInicio) / 1000).toFixed(1));
+    return {
+      ok: perfilesProcesados > 0,
+      idLote: idLote,
+      proyecto: proyectoEfectivo,
+      modo: modoNorm,
+      ventanasProcesadas: ventanasMarcadas,
+      perfilesProcesados: perfilesProcesados,
+      barrasGeneradas: barrasGeneradas,
+      cortesGenerados: cortesGenerados,
+      resumenCompra: resumenCompra,
+      alertas: alertas,
+      tiempoSeg: tiempoSeg
+    };
+  } catch (e) {
+    console.error('[optimizarProyecto] Error crítico:', e);
+    return {
+      ok: false,
+      proyecto: limpiarTexto(nombreProyecto) || 'TODOS',
+      modo: modoNorm,
+      error: e.message,
+      tiempoSeg: Number(((new Date() - horaInicio) / 1000).toFixed(1))
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ==============================================================================
+// SECCIÓN 2: MENÚ MANUAL OPCIONAL EN GOOGLE SHEETS (SOLO USO EN ESCRITORIO)
+// ==============================================================================
 
 function onOpen() {
   SpreadsheetApp.getUi()
-      .createMenu('🏭 Gestión de Inventario')
-      .addItem('▶️ PRODUCCIÓN (Usa Stock y Actualiza)', 'ejecutarOptimizacion') 
-      .addSeparator()
-      .addItem('🧮 MODO SOLO (Solo Calcular)', 'ejecutarModoSolo')
-      .addSeparator()
-      .addItem('🔄 Recalcular Todo', 'actualizarTodo')
-      .addItem('👁️ Cambiar Vista', 'actualizarVista')
-      .addItem('🎨 Verificar Colores', 'verificarEstructuraYColores') 
-      .addSeparator()
-      .addItem('📄 Generar PDF Taller', 'generarPDFTaller') 
-      .addToUi();
+    .createMenu('CutPlanner Backend')
+    .addItem('Optimizar Pendientes (Modo Producción)', 'ejecutarProduccionManual')
+    .addItem('Optimizar Pendientes (Modo Solo)', 'ejecutarModoSoloManual')
+    .addSeparator()
+    .addItem('Recalcular Ventanas Pendientes', 'recalcularPendientesManual')
+    .addToUi();
 }
 
-/**
- * ==============================================================================
- * MODO SOLO / CALCULADORA
- * - Calcula necesidades sin usar inventario real.
- * - Usa presupuesto de tiempo dinámico y holgura de stock virtual.
- * ==============================================================================
- */
-function ejecutarModoSolo() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const horaInicioTotal = new Date();
-  ALERTAS = []; 
-  
-  let resumenCompra = new Map(); 
-  let todosLosIdsParaMarcar = []; 
-  let todosLosRetalesGenerados = [];
-  let trabajosProcesados = 0;
-
-  try {
-    console.log("--- 🧮 INICIO MODO SOLO (PRODUCCIÓN SIN STOCK) ---");
-    
-    // 1. SETUP COMÚN
-    CONFIG = leerConfiguracion(ss);
-    const hojaDatos = ss.getSheetByName(HOJA_DATOS_NOMBRE);
-    const hojaHistorico = prepararHojaHistorico(ss);
-    
-    // 2. SEPARADOR DE PROYECTO (Naranja)
-    gestionarSeparadorProyecto(hojaDatos);
-
-    // 3. ANÁLISIS Y ORDENACIÓN (Específico de Modo Solo)
-    console.log("--- 📋 Analizando complejidad de tareas... ---");
-    let tareasPendientes = [];
-    const longitudBarraUtil = CONFIG.Longitud_Util;
-
-    for (const configPerfil of TODOS_PERFILES) {
-      const trabajoPrevio = leerCortesPendientes(hojaDatos, configPerfil);
-      const numCortes = trabajoPrevio.cortes.length;
-      if (numCortes > 0) {
-        const longitudTotalNecesaria = trabajoPrevio.cortes.reduce((sum, c) => sum + c.medida, 0);
-        tareasPendientes.push({
-          config: configPerfil,
-          numCortes: numCortes,
-          longitudTotal: longitudTotalNecesaria
-        });
-      }
-    }
-    // Ordenar por complejidad
-    tareasPendientes.sort((a, b) => a.numCortes - b.numCortes);
-
-    if (tareasPendientes.length === 0) {
-       finalizarEjecucionComun(ss, 0, [], horaInicioTotal, "Modo Solo");
-       return;
-    }
-
-    // 4. CÁLCULO DEL PRESUPUESTO DE TIEMPO
-    const TIEMPO_TOTAL_DISPONIBLE_SEG = 300; 
-    let pesoTotal = 0;
-    tareasPendientes.forEach(t => { t.peso = t.numCortes * t.numCortes; pesoTotal += t.peso; });
-    
-    tareasPendientes.forEach(t => {
-      t.tiempoAsignado = Math.max(15, Math.round((t.peso / pesoTotal) * TIEMPO_TOTAL_DISPONIBLE_SEG));
-    });
-
-    // 5. BUCLE PRINCIPAL
-    for (const tarea of tareasPendientes) { 
-      const configPerfil = tarea.config;
-      const nombrePerfil = configPerfil.nombre;
-      const trabajo = leerCortesPendientes(hojaDatos, configPerfil); 
-      
-      console.log(`\n▶️ PROCESANDO: ${nombrePerfil} (${trabajo.cortes.length} cortes) ---`);
-      todosLosIdsParaMarcar.push(...trabajo.cortes.map(c => c.id));
-
-      // Stock Virtual con Holgura (x2)
-      let barrasMinimasTeoricas = Math.ceil(tarea.longitudTotal / longitudBarraUtil);
-      let barrasParaIntentar = barrasMinimasTeoricas * 2;
-      let stockVirtual = [];
-      for (let i = 1; i <= barrasParaIntentar; i++) {
-        stockVirtual.push(crearBarraVirtual(nombrePerfil, i));
-      }
-
-      let solucionFinal = findSolution_v31(trabajo.cortes, stockVirtual, tarea.tiempoAsignado);
-
-      if (solucionFinal) {
-        let barrasUsadasReales = solucionFinal.filter(b => b.esVirtual).length;
-        if (barrasUsadasReales > 0) resumenCompra.set(nombrePerfil, barrasUsadasReales);
-        
-        const [nuevosRetales, materialUsado] = escribirResultadosEnHistorico(hojaHistorico, solucionFinal, nombrePerfil, trabajo.cortes.length, "MODO_SOLO");
-        if (nuevosRetales && nuevosRetales.length > 0) todosLosRetalesGenerados.push(...nuevosRetales);
-        
-        trabajosProcesados++;
-      } else {
-        console.error(`🛑 [ABORTADO] Fallo en ${nombrePerfil}`);
-        ALERTAS.push(`❌ ${nombrePerfil}: Fallo de optimización complejo.`);
-      }
-    } 
-
-    // 6. FINALIZACIÓN ESPECÍFICA (Informe de Material)
-    console.log("--- Generando Informe Final de Material ---");
-    generarInformeMaterial(ss, resumenCompra, todosLosRetalesGenerados);
-    hojaHistorico.autoResizeColumns(1, CABECERAS_HISTORICO.length);
-
-    // 7. FINALIZACIÓN COMÚN (Vistas, Alertas, Marcado)
-    finalizarEjecucionComun(ss, trabajosProcesados, todosLosIdsParaMarcar, horaInicioTotal, "Modo Solo");
-
-  } catch (e) {
-    console.error(e);
-    SpreadsheetApp.getUi().alert("❌ ERROR CRÍTICO MODO SOLO:\n" + e.message);
-  }
+function ejecutarProduccionManual() {
+  const res = optimizarProyecto('', MODOS_EJECUCION.PRODUCCION);
+  _mostrarResumenManual(res);
 }
 
-/**
- * ==============================================================================
- * MODO PRODUCCIÓN / INVENTARIO
- * - Usa el stock real de la hoja 'Inventario'.
- * - Actualiza el inventario al terminar.
- * ==============================================================================
- */
-function ejecutarOptimizacion() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const horaInicioTotal = new Date();
-  ALERTAS = []; 
-  let todosLosIdsParaMarcar = []; 
-  let trabajosProcesados = 0;
-  const TIEMPO_LIMITE_POR_INTENTO_SEG = 120; 
-
-  try {
-    console.log("--- 🚀 INICIO OPTIMIZACIÓN (MODO INVENTARIO) ---");
-    
-    // 1. SETUP COMÚN
-    CONFIG = leerConfiguracion(ss);
-    const inventarioCompleto = leerInventario(ss);
-    const configSheet = ss.getSheetByName(HOJA_CONFIG_NOMBRE);
-    const inventarioSheet = ss.getSheetByName(HOJA_INVENTARIO_NOMBRE);
-    const hojaDatos = ss.getSheetByName(HOJA_DATOS_NOMBRE);
-    
-    if (!configSheet || !inventarioSheet || !hojaDatos) throw new Error("Faltan hojas esenciales.");
-    
-    const hojaHistorico = prepararHojaHistorico(ss);
-    const huellasExistentes = cargarHuellasExistentes(hojaHistorico);
-
-    // 2. SEPARADOR DE PROYECTO (Naranja)
-    gestionarSeparadorProyecto(hojaDatos);
-
-    // 3. BUCLE PRINCIPAL
-    for (const configPerfil of TODOS_PERFILES) { 
-      const nombrePerfil = configPerfil.nombre;
-      const trabajo = leerCortesPendientes(hojaDatos, configPerfil);
-      
-      if (trabajo.cortes.length === 0) continue;
-      console.log(`--- 🔄 Procesando: ${nombrePerfil} (${trabajo.cortes.length} cortes) ---`);
-      
-      if (huellasExistentes.has(trabajo.huella)) {
-        ALERTAS.push(`--- ${nombrePerfil} ---\nℹ️ Plan saltado (ya existe en histórico).`);
-        continue; 
-      }
-
-      ALERTAS.push(`--- ${nombrePerfil} ---`);
-      
-      let stockDisponible = inventarioCompleto.filter(item => item.perfil === nombrePerfil);
-      stockDisponible = sortStock(stockDisponible); 
-
-      let barrasNuevasVirtuales = 0;
-      let solucionFinal = null;
-      let stockParaIntentar = [...stockDisponible]; 
-      const LIMITE_BARRAS_VIRTUALES = trabajo.cortes.length + 2;
-
-      while (solucionFinal == null && barrasNuevasVirtuales <= LIMITE_BARRAS_VIRTUALES) {
-        horaInicioAlgoritmo = new Date(); 
-        let solucionIntento = findSolution_v31(trabajo.cortes, stockParaIntentar, TIEMPO_LIMITE_POR_INTENTO_SEG);
-        
-        if (solucionIntento) {
-          solucionFinal = solucionIntento;
-        } else {
-          barrasNuevasVirtuales++;
-          if (barrasNuevasVirtuales > LIMITE_BARRAS_VIRTUALES) {
-             ALERTAS.push(`❌ ${nombrePerfil}: No se encontró solución.`);
-             break;
-          }
-          stockParaIntentar.push(crearBarraVirtual(nombrePerfil, barrasNuevasVirtuales));
-        }
-      } 
-
-      if (solucionFinal) {
-        if (barrasNuevasVirtuales > 0) ALERTAS.push(`❗️ Se necesitaron ${barrasNuevasVirtuales} BARRAS NUEVAS.`);
-        
-        const [nuevosRetales, materialUsado] = escribirResultadosEnHistorico(hojaHistorico, solucionFinal, nombrePerfil, trabajo.cortes.length, trabajo.huella);
-        actualizarInventario(ss, materialUsado, nuevosRetales);
-        
-        const alertaStock = comprobarStockMinimo(ss, nombrePerfil);
-        if (alertaStock) ALERTAS.push(alertaStock);
-        
-        todosLosIdsParaMarcar.push(...trabajo.cortes.map(c => c.id)); 
-        trabajosProcesados++;
-      }
-    } 
-    
-    // 4. FINALIZACIÓN ESPECÍFICA (Inventario Visual)
-    SpreadsheetApp.flush();
-    aplicarFormatosInventario(configSheet, inventarioSheet); 
-    SpreadsheetApp.flush(); 
-
-    // 5. FINALIZACIÓN COMÚN
-    finalizarEjecucionComun(ss, trabajosProcesados, todosLosIdsParaMarcar, horaInicioTotal, "Modo Producción");
-
-  } catch (e) {
-    console.error(e);
-    SpreadsheetApp.getUi().alert("❌ ERROR MODO INVENTARIO:\n" + e.message);
-  }
+function ejecutarModoSoloManual() {
+  const res = optimizarProyecto('', MODOS_EJECUCION.MODO_SOLO);
+  _mostrarResumenManual(res);
 }
 
-/**
- * ==============================================================================
- * FUNCIONES AUXILIARES DE ORQUESTACIÓN
- * ==============================================================================
- */
-
-/**
- * Detecta si hay trabajos pendientes e inserta el separador de proyecto en Plan_Cortes.
- */
-/**
- * Detecta si hay trabajos pendientes e inserta el separador de proyecto en Plan_Cortes.
- * - Lee la Columna 23 (W) para obtener el Nombre del Proyecto.
- */
-function gestionarSeparadorProyecto(hojaDatos) {
-  try {
-    const lastRow = hojaDatos.getLastRow();
-    if (lastRow < 3) return;
-
-    // Columna I (9) = Check Hecha
-    // Columna W (23) = Nombre Proyecto
-    // Leemos ambos rangos para cruzar datos
-    const rangoChecks = hojaDatos.getRange(3, 9, lastRow - 2, 1).getValues();
-    
-    // Verificamos si existe la columna W, si no, evitamos error
-    let rangoNombres;
-    if (hojaDatos.getMaxColumns() >= 23) {
-      rangoNombres = hojaDatos.getRange(3, 23, lastRow - 2, 1).getValues();
-    } else {
-      console.warn("⚠️ La hoja no tiene Columna W (23) para el nombre del proyecto.");
-      rangoNombres = new Array(lastRow - 2).fill([""]);
-    }
-    
-    // Buscamos la PRIMERA fila que esté pendiente (Check != TRUE)
-    for (let i = 0; i < rangoChecks.length; i++) {
-      const hecha = rangoChecks[i][0];
-      if (hecha !== true && String(hecha).toUpperCase() !== "TRUE") {
-        // Encontramos trabajo pendiente. ¿Qué proyecto es?
-        let nombreProyecto = rangoNombres[i][0];
-        
-        if (!nombreProyecto || nombreProyecto === "") {
-          nombreProyecto = "PROYECTO SIN NOMBRE (Revisar Col W)";
-        }
-        
-        // Insertamos separador y salimos (solo uno por lote)
-        if (typeof insertarSeparadorProyecto === 'function') {
-          insertarSeparadorProyecto(nombreProyecto);
-        }
-        return; 
-      }
-    }
-  } catch(e) {
-    console.warn("Error insertando separador: " + e);
-  }
-}
-
-/**
- * Lógica común de cierre: Vistas, Marcado y Alertas.
- */
-function finalizarEjecucionComun(ss, trabajosProcesados, idsParaMarcar, horaInicio, nombreModo) {
+function recalcularPendientesManual() {
+  const res = recalcularProyecto('', true);
   const ui = SpreadsheetApp.getUi();
-  const tiempoTotal = ((new Date() - horaInicio) / 1000).toFixed(1);
-
-  if (trabajosProcesados > 0) {
-    // 1. Generar Vistas Visuales
-    generarVistaTecnicaAuto();
-    dividirTablaParaImpresionClonada();
-
-    // 2. Marcar como realizados en la hoja de datos
-    if (idsParaMarcar.length > 0) {
-      console.log("\n--- Marcando trabajos como REALIZADOS ---");
-      marcarCortesComoHechos(ss.getSheetByName(HOJA_DATOS_NOMBRE), idsParaMarcar);
-    }
-
-    // 3. Alerta Final
-    let mensaje = `✅ ¡${nombreModo} Completado en ${tiempoTotal}s!\nSe procesaron ${trabajosProcesados} perfiles.`;
-    generarPDFTaller();
-    if (ALERTAS.length > 0) {
-      mensaje += "\n\n⚠️ RESUMEN:\n" + ALERTAS.join("\n");
-    }
-    ui.alert(mensaje);
-
+  if (res.ok) {
+    ui.alert(`Recálculo completado: ${res.actualizadas} ventana(s) actualizadas.`);
   } else {
-    ui.alert(`ℹ️ ${nombreModo}: No se encontraron trabajos nuevos pendientes.`);
+    ui.alert(`Recálculo con errores (${res.actualizadas} OK):\n` + res.errores.join('\n'));
   }
+}
+
+function _mostrarResumenManual(res) {
+  const ui = SpreadsheetApp.getUi();
+  if (!res.ok && res.error) {
+    ui.alert(`Error en ${res.modo}:\n${res.error}`);
+    return;
+  }
+  const lineas = [
+    `Modo: ${res.modo} (${res.tiempoSeg}s)`,
+    `Lote: ${res.idLote || '-'}`,
+    `Proyecto: ${res.proyecto}`,
+    `Ventanas planificadas: ${res.ventanasProcesadas}`,
+    `Perfiles: ${res.perfilesProcesados} | Barras: ${res.barrasGeneradas} | Cortes: ${res.cortesGenerados}`
+  ];
+  const compraKeys = Object.keys(res.resumenCompra || {});
+  if (compraKeys.length > 0) {
+    lineas.push('', 'Barras nuevas necesarias:');
+    compraKeys.forEach(k => lineas.push(`- ${k}: ${res.resumenCompra[k]}`));
+  }
+  if (res.alertas && res.alertas.length > 0) {
+    lineas.push('', 'Avisos:', ...res.alertas);
+  }
+  ui.alert(lineas.join('\n'));
 }
